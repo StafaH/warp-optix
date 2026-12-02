@@ -46,7 +46,10 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -55,6 +58,25 @@
 namespace py = pybind11;
 
 namespace {
+
+// The extension links no CUDA library (see extension.cpp), so resolve the driver call at run time.
+// Warp has already loaded the driver.
+using CtxGetCurrentFn = CUresult(CUDAAPI*)(CUcontext*);
+
+CtxGetCurrentFn ctx_get_current() {
+    static const CtxGetCurrentFn function = [] {
+#ifdef _WIN32
+        HMODULE driver = LoadLibraryExA("nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return driver ? reinterpret_cast<CtxGetCurrentFn>(GetProcAddress(driver, "cuCtxGetCurrent")) : nullptr;
+#else
+        void* driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        return driver ? reinterpret_cast<CtxGetCurrentFn>(dlsym(driver, "cuCtxGetCurrent")) : nullptr;
+#endif
+    }();
+    if (!function)
+        throw std::runtime_error("Cannot load cuCtxGetCurrent from the NVIDIA driver library");
+    return function;
+}
 
 // warp-optix has no NVIDIA-issued application ID, so NGX identifies it by project ID.
 // Applications built on warp-optix should pass their own project ID (Python:
@@ -458,7 +480,7 @@ DlssRRDenoiser create(DlssRRContext& context, const DlssRRInitInfo& initInfo, ui
     createFlags |= initInfo.autoExposure ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0;
 
     CUcontext cuContext = nullptr;
-    if (cuCtxGetCurrent(&cuContext) != CUDA_SUCCESS || cuContext == nullptr)
+    if (ctx_get_current()(&cuContext) != CUDA_SUCCESS || cuContext == nullptr)
         throw std::runtime_error("DLSS RR requires a current CUDA context.");
 
     Parameters params;
